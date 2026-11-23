@@ -1,0 +1,4 @@
+interface:
+  display_name: "Migrate Projects Safely"
+  short_description: "Inventory, move, and verify local project repos"
+  default_prompt: "Use $migrate-projects-safely to inventory local repos, migrate them into my workspace, and verify .git and trust paths."
