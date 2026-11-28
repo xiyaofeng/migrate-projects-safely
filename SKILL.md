@@ -1,6 +1,6 @@
 ---
 name: migrate-projects-safely
-description: Safely migrate local project directories, especially Git repos, into a preferred workspace by inventorying first, checking destination collisions, moving whole repo roots to preserve .git/history/untracked files, updating Codex trust paths, and verifying the final state. Use when the user asks to migrate existing projects, consolidate repos into a workspace, fix Codex project placement/trust paths, or repeat the prior "project migration" workflow.
+description: Inventory and safely migrate local Git projects using Python 3.11 and Git. Supports same-volume moves on macOS and Linux and verified cross-volume copies on macOS with a retained original for manual rollback and cleanup. Use for local project consolidation, Git workspace migration, and authorized Codex trust or Desktop source updates.
 ---
 
 # Migrate Projects Safely
@@ -13,14 +13,18 @@ Inventory the repositories, dry-run the plan, execute, and verify. Then migrate 
 
 ## 1. Inventory
 
-Locate `scripts/project_migrator.py` relative to this SKILL.md. Set `migration_script` to its actual absolute path. Use a fresh private directory for each plan. The plan may contain sensitive local paths.
+Locate this SKILL.md and set `migration_skill` to its directory. Use the interpreter with the locked dependency installed. Use a fresh private directory for each plan. The plan may contain sensitive local paths.
 
 ```bash
-migration_script="/absolute/path/to/migrate-projects-safely/scripts/project_migrator.py"
+migration_skill="/absolute/path/to/migrate-projects-safely"
+migration_python="$migration_skill/.venv/bin/python"
+if [ ! -x "$migration_python" ]; then migration_python=python3; fi
+"$migration_python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11+ required")'
+migration_script="$migration_skill/scripts/project_migrator.py"
 migration_run="$(mktemp -d "${TMPDIR:-/tmp}/project-migration.XXXXXXXX")"
 migration_plan="$migration_run/plan.json"
 
-python3 "$migration_script" plan \
+"$migration_python" "$migration_script" plan \
   --source "$HOME/Documents" \
   --destination "$HOME/Documents/Codex workspace" \
   --max-depth 4 \
@@ -34,31 +38,41 @@ For a registered Codex Desktop project, capture its current source path and proj
 ## 2. Preview and Move
 
 ```bash
-python3 "$migration_script" execute --plan "$migration_plan"
-python3 "$migration_script" execute --plan "$migration_plan" --execute
+"$migration_python" "$migration_script" execute --plan "$migration_plan"
+"$migration_python" "$migration_script" execute --plan "$migration_plan" --execute
 ```
 
 The first command is a dry run. Run the second after reviewing the preview and confirming the move is authorized. Save the JSON results if you need a record of a batch. A failed move returns a nonzero exit code. A runtime failure reports earlier moves and blocks remaining moves in that run. After resolving the problem, review the same plan in dry-run mode. `already-moved` identifies a repository already verified at its recorded target. Inspect both paths before retrying if the output reports a collision or a rename that completed without verification.
 
-Moves require an exclusive same-filesystem rename. Cross-filesystem paths are flagged in the plan and a later `EXDEV` failure leaves the source in place. Linked worktrees, standalone submodules and separate Git directories, and external Git object alternates require a Git-aware procedure. Moving a parent repository with ordinary initialized submodules is supported. The planner queries case sensitivity on macOS and conservatively treats case variants as collisions when the rules are unknown. Unicode-normalization equivalents are treated as collisions. The tool stops before moving projects listed in a plan with errors.
+Same-volume moves use exclusive rename and keep the original repository identity. A stale same-volume plan fails if the rename would now cross volumes. Cross-volume moves on macOS require persistent volume UUIDs, a target that supports exclusive rename and the source's required attributes, and a private record directory on a volume other than the target. Before copying, the tool probes the required owners and groups on the target for each relevant entry type. The staged copy is checked for file contents, entry types, link targets, mode including executable bits, ownership, file flags, ACLs and extended attribute values. Unsupported special entries stop the operation. Git history and repository layout are checked before publication and on the actual destination. Copy-time free space remains subject to change.
 
-Object and reference storage must use ordinary in-tree files and directories. Partial clones and symlinks in those trees require a separate procedure. Git config includes declared by the repository must use real relative paths that stay inside the project, including nested includes. The tool permits `onbranch` and `hasconfig:remote.*.url` conditions with those paths. It rejects location-based conditions such as `gitdir` and `gitdir/i`. The checks use repository config independently of user and system config. Review any user-level rules keyed to the old path separately.
+At cutover, stop writers in both trees, including IDEs, Git maintenance and build tasks. The tool records intent before publishing the copy and before renaming the original on its own volume. The original becomes `<name>-<local rename date plus 30 days>-<operation ID>`. A restart on a later day updates the recorded intent if the original still needs to be renamed. After the rename, the actual backup path stays fixed. The report names the actual copy and record. The date is a naming convention, and you decide when to remove the retained original. The tool never schedules cleanup.
+
+The default private record directory is `~/.local/state/migrate-projects-safely`. Supply `--state-dir PATH` with `plan` to choose another private location. The plan keeps that location for later commands. Use the same location for fresh inventories so already registered backups are recognized. `plan` reports the move method, the estimated space and available space when copying, and whether it retains the original. Repeat `--exclude PATH` to skip scan candidates. Exclusions do not hide the contents of a selected repository.
+
+A stopped copy or cutover leaves the source, published target or identifiable staging material available. Re-run the same approved plan after addressing the reported issue. A partial stage that fails verification is preserved. Inspect it and plan again from the intact source when a safe retry of the original plan is unavailable. Remount at the planned path to continue. A changed UUID or unconfirmed anchor stops recovery. Keep the record even after manually cleaning up a backup.
+
+Linked worktrees, standalone submodules, external Git metadata, partial clones, and symbolic links inside object and reference storage need separate procedures. Independent nested repositories are blocked even when excluded from inventory. Initialized submodules registered in the parent with absorbed Git metadata and deinitialized submodule history are supported. Old-style embedded submodule Git directories require a separate migration.
+
+Repository-local includes must stay inside the project. Location-specific includes are blocked. For supported Git hook and local remote paths, the tool projects the entire approved batch and checks that the paths still reach the same dependencies. Future symbolic links are resolved using the target volume's known naming rules. An absolute path into another repository's old location blocks the batch if that move would vacate the path. It checks a repository-configured submodule URL override from the parent worktree. A relative URL initialized from `.gitmodules` uses the parent's default remote. User-level Git rules, absolute paths in virtual environments, IDE settings and scheduled tasks may need separate updates. Inspect these before using the project in its new location.
 
 ## 3. Verify
 
 ```bash
-python3 "$migration_script" verify --plan "$migration_plan"
+"$migration_python" "$migration_script" verify --plan "$migration_plan"
 ```
 
-Each target must pass Git checks and match the recorded source's filesystem identity. The tool checks history with `git fsck --full`, including objects reachable through refs and reflogs, for the repository and stored submodules. The check can take time for large histories. The original path must be vacant or an exact symlink to the verified target. Identity is local to the filesystem and is intended for the same-volume migration. It cannot establish identity after a copy or restore. Regenerate legacy plans from intact sources. If a legacy plan's source has already been moved, verify the old and new locations manually using independent evidence before changing trust.
+Each target must pass Git checks and match the recorded repository identity. Cross-volume targets also require a complete durable record. When the retained original has been removed manually, verification reports that rollback is unavailable. The tool checks history with `git fsck --full`, including objects reachable through refs and reflogs, for the repository and stored submodules. The check can take time for large histories. The original path must be vacant or an exact symlink to the verified target. Earlier plans with an identity remain eligible for same-volume verification where the old identity and paths still match. Re-plan before executing a legacy plan when volume or spelling evidence is required. Earlier plans cannot prove a cross-volume copy. Regenerate plans that lack identity from intact sources. If a legacy plan's source has already been moved, verify the old and new locations manually using independent evidence before changing trust.
 
 ## 4. Optionally Update Codex Trust
 
-Run after verification and with authorization for the intended trust changes. Preview first. An explicit destination setting takes precedence. When the destination has none, the old explicit setting is transferred. The old `trust_level` field is removed. Other project fields are preserved. A project without an explicit setting and the workspace root keep their existing state by default.
+Run after verification and with authorization for the intended trust changes. Preview first. An explicit destination setting, including a physically equivalent key, takes precedence. Conflicting equivalent keys stop the update. The preview may include an alias action to carry that same value to the physical destination spelling. When the destination has none, the old explicit setting is transferred. The old `trust_level` field is removed. Other project fields are preserved. A project without an explicit setting and the workspace root keep their existing state by default.
+
+During planning, include known source symlink aliases used in Codex trust settings as additional `--source` arguments. The plan records their connection to the same repository. If a configured but unrecorded symlink chain still leads through the old source after the move, trust preview and execution stop. Review the original relationship and handle the trust entry explicitly. This also applies when an old-path compatibility link has made the unrecorded alias resolve to the new target.
 
 ```bash
-python3 "$migration_script" trust --plan "$migration_plan" --config "$HOME/.codex/config.toml"
-python3 "$migration_script" trust --plan "$migration_plan" --config "$HOME/.codex/config.toml" --execute
+"$migration_python" "$migration_script" trust --plan "$migration_plan" --config "$HOME/.codex/config.toml"
+"$migration_python" "$migration_script" trust --plan "$migration_plan" --config "$HOME/.codex/config.toml" --execute
 ```
 
 When explicitly authorized, use `--trust-level trusted` or `--trust-level untrusted` to fill in unset project entries. To also set an unset workspace root, include `--include-workspace` and review its broader scope independently. Use the same options for preview and execution. Only use exact absolute paths in Codex project keys.
@@ -66,6 +80,10 @@ When explicitly authorized, use `--trust-level trusted` or `--trust-level untrus
 Inspect the `changes` array in the preview. Each entry gives the affected path, the action, and the before and after trust levels. A transfer names its source, and a removal has a null after value. An empty array indicates there are no settings to change. Execution reports the actual changes calculated from the current config.
 
 The command verifies the complete migration again. It validates the candidate TOML before writing and atomically replaces an existing config after saving a private `config.toml.before-*` copy. Keep the copy to recover the original content. Avoid editing the config concurrently in another application. Review the resulting configuration using the installed Codex CLI, for example `codex doctor --summary` where available. CLI config loading and Desktop registration are separate checks.
+
+### Restore the retained original manually
+
+Use the saved record to identify the original, the final target and the retained copy. Verify the completed migration first and inspect the target for new commits and local files. Keep the target and new work in place. Check that the original pathname is vacant, including dangling links, and that the retained directory is the recorded original on the expected volume. With the user's rollback authorization, rename that directory back to the original pathname using a same-volume no-overwrite rename and verify Git history and local files at that path. Keep the old record as evidence. Once restored, the old migration should fail verification because its original path is occupied. Coordinate any Desktop source or Codex trust change separately with the user.
 
 ## 5. Check Codex Desktop Registration
 
@@ -94,10 +112,10 @@ plan = build_migration_plan(
 results = execute_migration_plan(plan, execute=False)
 ```
 
-- `build_migration_plan(sources, destination, max_depth=4)` returns a `MigrationPlan`.
+- `build_migration_plan(sources, destination, max_depth=4, *, exclude=(), state_dir=None)` returns a `MigrationPlan`.
 - `execute_migration_plan(plan, execute=False)` and `verify_migration_plan(plan)` return per-project `OperationResult` entries. Inspect every status. Invalid or error-bearing plans raise `ProjectMigrationError`.
 - `update_codex_trust_paths(plan, config_path, execute=False, trust_level=None, *, include_workspace=False)` returns a `TrustResult` with the standard operation fields and a tuple of `TrustChange` entries. Failures raise `ProjectMigrationError`.
 
 ## Dependencies and Regression Tests
 
-Use Python 3.11 or newer and Git. The migration uses native exclusive rename on macOS and Linux filesystems that support it. TOML edits also require the pinned TOML Kit wheel in `requirements.txt`. See [README.md](README.md) for installation and the test command.
+Use Python 3.11 or newer and Git. The migration uses native exclusive rename on macOS and Linux filesystems that support it. Cross-volume copying uses the macOS system copy tool and requires verified metadata and volume identities. TOML edits also require the pinned TOML Kit wheel in `requirements.txt`. See [README.md](README.md) for installation and the test command.

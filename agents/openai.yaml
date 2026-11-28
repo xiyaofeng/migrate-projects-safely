@@ -1,4 +1,4 @@
 interface:
   display_name: "Migrate Projects Safely"
-  short_description: "Inventory, move, and verify local project repos"
-  default_prompt: "Use $migrate-projects-safely to inventory local Git repos and preview the exact moves. Execute the authorized plan, verify the moved repositories, and check separately which Codex trust updates are authorized."
+  short_description: "Verify local Git moves and cross-volume copies"
+  default_prompt: "Use $migrate-projects-safely to inventory local Git repos and preview the exact moves. Execute the authorized plan, verify the moved repositories and any retained original, and check separately which Codex trust updates are authorized."

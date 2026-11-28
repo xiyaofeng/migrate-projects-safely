@@ -1,6 +1,6 @@
 # Migrate Projects Safely
 
-A Codex skill for inventorying, moving, and verifying local Git projects on the same filesystem while preserving history and local files. It also covers transferring explicit Codex trust settings and checking Codex Desktop project registration.
+A Codex skill for inventorying, moving, and verifying local Git projects while preserving history and local files. It supports exclusive same-volume moves on macOS and Linux, and verified cross-volume copies on supported macOS volumes. Cross-volume migration retains the original for manual rollback and cleanup. It also covers transferring explicit Codex trust settings and checking Codex Desktop project registration.
 
 ## Install
 
@@ -19,7 +19,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
 ```
 
-Use `.venv/bin/python` in place of `python3` in the workflow when using this environment. Invoke `$migrate-projects-safely` in Codex with the source directories and destination workspace. Review the exact move plan and verify the result before making any authorized trust edits. See [SKILL.md](SKILL.md) for the workflow, recovery notes, and Python API.
+The workflow uses the skill’s `.venv/bin/python` when available. Its fallback checks that `python3` is at least 3.11. Install the pinned wheel in whichever environment runs the helper before making a TOML change. Invoke `$migrate-projects-safely` in Codex with the source directories and destination workspace. Review the exact move plan and verify the result before making any authorized trust edits. See [SKILL.md](SKILL.md) for the workflow, recovery notes, and Python API.
 
 ## Regression tests
 
