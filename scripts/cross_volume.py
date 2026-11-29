@@ -224,6 +224,12 @@ class Tree(NamedTuple):
     executable: bool
     ownership: tuple[tuple[int, int, int], ...]
     copy_digest: str
+    digest_without_root_provenance: str | None
+
+    def matches_before_rename(self, digest: str) -> bool:
+        # Matching the digest with the root attribute omitted proves it was
+        # absent before the rename. A replacement or removal cannot match.
+        return digest in (self.digest, self.digest_without_root_provenance)
 
 
 PROVENANCE = b"com.apple.provenance".hex()
@@ -237,10 +243,12 @@ def portable_row(row):
     return (*row[:5], ([item for item in attrs if item[0] != PROVENANCE], acl), row[6])
 
 
-def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, entries=None) -> Tree:
+def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, entries=None,
+         after_rename=False) -> Tree:
     """Hash path names, types, contents and required metadata without following links."""
     checksum = hashlib.sha256()
     copy_checksum = hashlib.sha256()
+    before_rename_checksum = None
     blocks = 0
     symlinks = executable = False
     hardlinks = {}
@@ -248,7 +256,7 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
     root_dev = path.lstat().st_dev
 
     def visit(entry: Path, relative: str) -> None:
-        nonlocal blocks, symlinks, executable
+        nonlocal blocks, symlinks, executable, before_rename_checksum
         info = entry.lstat()
         kind = stat.S_IFMT(info.st_mode)
         before = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
@@ -277,8 +285,14 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
                 payload = os.readlink(entry)
             row = (relative, info.st_mode, info.st_uid, info.st_gid,
                    getattr(info, "st_flags", 0), _mac_metadata(entry) if DARWIN else None, payload)
-            checksum.update(json.dumps(row, ensure_ascii=True).encode() + b"\n")
-            copy_checksum.update(json.dumps(portable_row(row), ensure_ascii=True).encode() + b"\n")
+            strict = json.dumps(row, ensure_ascii=True).encode() + b"\n"
+            portable = json.dumps(portable_row(row), ensure_ascii=True).encode() + b"\n"
+            checksum.update(strict)
+            copy_checksum.update(portable)
+            if after_rename and not relative and portable != strict:
+                before_rename_checksum = hashlib.sha256(portable)
+            elif before_rename_checksum is not None:
+                before_rename_checksum.update(strict)
             if entries is not None:
                 entries[relative] = row[1:]
         elif DARWIN:
@@ -293,7 +307,8 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
             raise ProjectMigrationError(f"Source or copy changed during inspection: {entry}")
 
     visit(path, "")
-    return Tree(checksum.hexdigest(), blocks, symlinks, executable, tuple(sorted(ownership)), copy_checksum.hexdigest())
+    return Tree(checksum.hexdigest(), blocks, symlinks, executable, tuple(sorted(ownership)), copy_checksum.hexdigest(),
+                before_rename_checksum.hexdigest() if before_rename_checksum is not None else None)
 
 
 def copy_repository(source: Path, stage: Path) -> None:
@@ -418,7 +433,7 @@ class RecordStore:
         if record["version"] == 2 and (record.get("digest_format") != "strict-v1+copy-v2" or
                 (phase != "copying" and (type(record["provenance_count"]) is not int or record["provenance_count"] < 0))):
             raise ProjectMigrationError(f"Unknown migration digest format: {file}")
-        for key in ("digest", "stage_digest"):
+        for key in ("digest", "stage_digest", "target_digest"):
             if key in record and (not isinstance(record[key], str) or len(record[key]) != 64 or
                                   any(ch not in "0123456789abcdef" for ch in record[key])):
                 raise ProjectMigrationError(f"Invalid {key} in migration record: {file}")
@@ -687,12 +702,14 @@ def _transfer(project, store: RecordStore, identify, rename) -> str:
                 raise FileExistsError(errno.EEXIST, "Final target is occupied while staging still exists", str(target))
             sync_dir(target.parent)
             actual = check_repository(target, record["target_identity"], identify)
-            if tree(target).digest != record["stage_digest"] or tree(source).digest != record["digest"]:
+            published_tree = tree(target, after_rename=True)
+            if not published_tree.matches_before_rename(record["stage_digest"]) or tree(source).digest != record["digest"]:
                 raise ProjectMigrationError("Final target or source differs from the verified copy")
             backup = current_backup()
             if os.path.lexists(backup):
                 raise FileExistsError(errno.EEXIST, "Rollback copy path is occupied", str(backup))
-            record.update(phase="retain", backup=str(backup), target_identity=actual)
+            record.update(phase="retain", backup=str(backup), target_identity=actual,
+                          target_digest=published_tree.digest)
             store.write(record)
 
         if record["phase"] != "retain":
@@ -702,7 +719,8 @@ def _transfer(project, store: RecordStore, identify, rename) -> str:
         check_repository(target, record["target_identity"], identify)
         if os.path.lexists(source):
             actual = check_repository(source, project.identity, identify)
-            if tree(target).digest != record["stage_digest"] or tree(source).digest != record["digest"]:
+            target_digest = record.get("target_digest", record["stage_digest"])
+            if tree(target).digest != target_digest or tree(source).digest != record["digest"]:
                 raise ProjectMigrationError("Source or target changed before retaining the original")
             # A durable intent may have been prepared on an earlier day.
             # The existing name stays authoritative once the source is gone.
@@ -720,7 +738,7 @@ def _transfer(project, store: RecordStore, identify, rename) -> str:
             rename(source, backup, actual)
         sync_dir(source.parent)
         original = check_repository(backup, project.identity, identify)
-        if os.path.lexists(source) or tree(backup).digest != record["digest"]:
+        if os.path.lexists(source) or not tree(backup, after_rename=True).matches_before_rename(record["digest"]):
             raise ProjectMigrationError("Cannot verify the retained original and vacated source path")
         check_volumes()
         record.update(phase="complete", backup_identity=original)

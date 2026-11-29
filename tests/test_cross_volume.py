@@ -136,6 +136,141 @@ class CrossVolumeTests(unittest.TestCase):
         self.assertEqual(self.record()["backup"], record["backup"])
         self.assertEqual((self.target / "new-work").read_text(), "keep me")
 
+    def test_retaining_original_accepts_added_root_provenance(self):
+        original_metadata = migration.cross._mac_metadata
+        plan = self.plan()
+        inode = self.source.stat().st_ino
+
+        def metadata(path):
+            attrs, acl = original_metadata(path)
+            attrs = [(key, value) for key, value in attrs if key != migration.cross.PROVENANCE]
+            if path.parent == self.source.parent and path != self.source:
+                attrs.append((migration.cross.PROVENANCE, "added"))
+            return sorted(attrs), acl
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            self.move(plan, "moved")
+            record = self.record()
+            self.assertEqual(record["phase"], "complete")
+            self.assertEqual(record["provenance_count"], 0)
+            self.assertEqual(Path(record["backup"]).stat().st_ino, inode)
+            self.assertFalse(self.source.exists())
+            self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
+            self.move(plan, "already-moved")
+
+    def test_resume_after_retain_checks_all_other_backup_changes(self):
+        plan = self.plan()
+        original_metadata = migration.cross._mac_metadata
+        rename = migration._rename_exclusive
+        child = self.source / "child"
+        child.mkdir()
+        added_child_provenance = False
+
+        def metadata(path):
+            attrs, acl = original_metadata(path)
+            attrs = [(key, value) for key, value in attrs if key != migration.cross.PROVENANCE]
+            if ((path.parent == self.source.parent and path != self.source)
+                    or (path.name == child.name and added_child_provenance)):
+                attrs.append((migration.cross.PROVENANCE, "added"))
+            return sorted(attrs), acl
+
+        def interrupt_after_rename(source, target, identity):
+            rename(source, target, identity)
+            if source == self.source:
+                raise OSError("interrupted after retaining original")
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            with patch.object(migration, "_rename_exclusive", side_effect=interrupt_after_rename):
+                self.assertIn("interrupted after retaining original", self.move(plan, "failed").message)
+            record = self.record()
+            self.assertEqual(record["phase"], "retain")
+            backup = Path(record["backup"])
+            (self.target / "new-work").write_text("keep me")
+            added_child_provenance = True
+            self.assertIn("Cannot verify the retained original", self.move(plan, "failed").message)
+            added_child_provenance = False
+            subprocess.run(["xattr", "-w", "com.example.business", "changed", backup], check=True)
+            self.assertIn("Cannot verify the retained original", self.move(plan, "failed").message)
+            subprocess.run(["xattr", "-d", "com.example.business", backup], check=True)
+            tracked = backup / "tracked"
+            tracked.write_text("changed")
+            self.assertIn("Cannot verify the retained original", self.move(plan, "failed").message)
+            self.assertEqual(self.record(), record)
+            tracked.write_text("history")
+            self.move(plan, "moved")
+            self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
+            self.assertEqual((self.target / "new-work").read_text(), "keep me")
+
+    def test_retaining_original_rejects_replaced_or_removed_root_provenance(self):
+        plan = self.plan()
+        original_metadata = migration.cross._mac_metadata
+        retained_provenance = "replaced"
+
+        def metadata(path):
+            attrs, acl = original_metadata(path)
+            attrs = [(key, value) for key, value in attrs if key != migration.cross.PROVENANCE]
+            if path == self.source:
+                attrs.append((migration.cross.PROVENANCE, "present"))
+            elif path.parent == self.source.parent and retained_provenance is not None:
+                attrs.append((migration.cross.PROVENANCE, retained_provenance))
+            return sorted(attrs), acl
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            self.assertIn("Cannot verify the retained original", self.move(plan, "failed").message)
+            record = self.record()
+            self.assertEqual(record["phase"], "retain")
+            self.assertTrue(Path(record["backup"]).is_dir())
+            retained_provenance = None
+            self.assertIn("Cannot verify the retained original", self.move(plan, "failed").message)
+            self.assertEqual(self.record(), record)
+
+    def test_resume_publication_checks_then_pins_strict_target_digest(self):
+        plan = self.plan()
+        original_metadata = migration.cross._mac_metadata
+        rename = migration._rename_exclusive
+        write = migration.cross.RecordStore.write
+        target_provenance = "added"
+        changed_child = True
+
+        def metadata(path):
+            attrs, acl = original_metadata(path)
+            attrs = [(key, value) for key, value in attrs if key != migration.cross.PROVENANCE]
+            if path == self.target:
+                attrs.append((migration.cross.PROVENANCE, target_provenance))
+            if path == self.target / "tracked" and changed_child:
+                attrs.append((migration.cross.PROVENANCE, "child changed"))
+            return sorted(attrs), acl
+
+        def interrupt_publication(source, target, identity):
+            rename(source, target, identity)
+            if target == self.target:
+                raise OSError("interrupted after publication")
+
+        def interrupt_retain(store, record, **options):
+            write(store, record, **options)
+            if record["phase"] == "retain":
+                raise OSError("interrupted before retaining original")
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            with patch.object(migration, "_rename_exclusive", side_effect=interrupt_publication):
+                self.assertIn("interrupted after publication", self.move(plan, "failed").message)
+            self.assertEqual(self.record()["phase"], "publish")
+            self.assertIn("Final target or source differs", self.move(plan, "failed").message)
+            self.assertTrue(self.source.exists())
+            changed_child = False
+            with patch.object(migration.cross.RecordStore, "write", interrupt_retain):
+                self.assertIn("interrupted before retaining original", self.move(plan, "failed").message)
+            record = self.record()
+            self.assertEqual(record["phase"], "retain")
+            self.assertNotEqual(record["stage_digest"], record["target_digest"])
+            self.assertEqual(record["provenance_count"], 0)
+            target_provenance = "changed after verification"
+            self.assertIn("changed before retaining the original", self.move(plan, "failed").message)
+            self.assertTrue(self.source.exists())
+            target_provenance = "added"
+            self.move(plan, "moved")
+            self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
+
     def test_enospc_and_source_change_keep_original(self):
         plan = self.plan()
         copy = migration.cross.copy_repository
@@ -306,7 +441,7 @@ class CrossVolumeTests(unittest.TestCase):
         self.move(plan, "moved")
         record = self.record()
         record["version"] = 1
-        for key in ("digest_format", "stage_digest", "provenance_count"):
+        for key in ("digest_format", "stage_digest", "target_digest", "provenance_count"):
             del record[key]
         store = migration.cross.RecordStore(self.state)
         store.write(record)
