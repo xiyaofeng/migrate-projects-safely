@@ -22,6 +22,10 @@ class ProjectMigrationError(RuntimeError):
     """The requested operation cannot establish a safe migration state."""
 
 
+class InspectionChanged(ProjectMigrationError):
+    """An entry's stat evidence changed during traversal."""
+
+
 DARWIN = sys.platform == "darwin"
 LIBC = C.CDLL(None, use_errno=True)
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -224,31 +228,37 @@ class Tree(NamedTuple):
     executable: bool
     ownership: tuple[tuple[int, int, int], ...]
     copy_digest: str
-    digest_without_root_provenance: str | None
+    digests_without_root_xattr: tuple[str, ...]
 
     def matches_before_rename(self, digest: str) -> bool:
         # Matching the digest with the root attribute omitted proves it was
         # absent before the rename. A replacement or removal cannot match.
-        return digest in (self.digest, self.digest_without_root_provenance)
+        return self.digest == digest or digest in self.digests_without_root_xattr
 
 
 PROVENANCE = b"com.apple.provenance".hex()
+MACL = b"com.apple.macl".hex()
+INSPECTION_FIELDS = ("st_dev", "st_ino", "st_size", "st_ctime_ns", "st_mtime_ns")
 
 
-def portable_row(row):
+def _without_xattr(row, attribute):
     metadata = row[5]
     if metadata is None:
         return row
     attrs, acl = metadata
-    return (*row[:5], ([item for item in attrs if item[0] != PROVENANCE], acl), row[6])
+    return (*row[:5], ([item for item in attrs if item[0] != attribute], acl), row[6])
+
+
+def portable_row(row):
+    return _without_xattr(row, PROVENANCE)
 
 
 def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, entries=None,
-         after_rename=False) -> Tree:
+         added_root_xattrs=()) -> Tree:
     """Hash path names, types, contents and required metadata without following links."""
     checksum = hashlib.sha256()
     copy_checksum = hashlib.sha256()
-    before_rename_checksum = None
+    before_rename_checksums = []
     blocks = 0
     symlinks = executable = False
     hardlinks = {}
@@ -256,10 +266,10 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
     root_dev = path.lstat().st_dev
 
     def visit(entry: Path, relative: str) -> None:
-        nonlocal blocks, symlinks, executable, before_rename_checksum
+        nonlocal blocks, symlinks, executable
         info = entry.lstat()
         kind = stat.S_IFMT(info.st_mode)
-        before = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+        before = tuple(getattr(info, field) for field in INSPECTION_FIELDS)
         if info.st_dev != root_dev or kind not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
             raise ProjectMigrationError(f"Cross-volume copy cannot preserve special or mounted entry: {entry}")
         ownership.add((kind, info.st_uid, info.st_gid))
@@ -289,10 +299,17 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
             portable = json.dumps(portable_row(row), ensure_ascii=True).encode() + b"\n"
             checksum.update(strict)
             copy_checksum.update(portable)
-            if after_rename and not relative and portable != strict:
-                before_rename_checksum = hashlib.sha256(portable)
-            elif before_rename_checksum is not None:
-                before_rename_checksum.update(strict)
+            if not relative and kind == stat.S_IFDIR:
+                # Each candidate omits exactly one root attribute and retains
+                # every other strict row, including the other root attributes.
+                for attribute in added_root_xattrs:
+                    alternate = _without_xattr(row, attribute)
+                    if alternate != row:
+                        before_rename_checksums.append(hashlib.sha256(
+                            json.dumps(alternate, ensure_ascii=True).encode() + b"\n"))
+            else:
+                for candidate in before_rename_checksums:
+                    candidate.update(strict)
             if entries is not None:
                 entries[relative] = row[1:]
         elif DARWIN:
@@ -303,12 +320,13 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
             if durable:
                 sync_dir(entry)
         after = entry.lstat()
-        if before != (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns, after.st_mtime_ns):
-            raise ProjectMigrationError(f"Source or copy changed during inspection: {entry}")
+        changed = [field for field, value in zip(INSPECTION_FIELDS, before) if value != getattr(after, field)]
+        if changed:
+            raise InspectionChanged(f"Source or copy changed during inspection: {entry} ({', '.join(changed)})")
 
     visit(path, "")
     return Tree(checksum.hexdigest(), blocks, symlinks, executable, tuple(sorted(ownership)), copy_checksum.hexdigest(),
-                before_rename_checksum.hexdigest() if before_rename_checksum is not None else None)
+                tuple(candidate.hexdigest() for candidate in before_rename_checksums))
 
 
 def copy_repository(source: Path, stage: Path) -> None:
@@ -608,12 +626,16 @@ def recovery_detail(project, store, record):
                     publication = "recorded target identity present; Git and content not reverified here"
             except (OSError, RuntimeError, ValueError):
                 pass
+    next_step = (
+        "Keep both repositories quiescent. Retry the same plan after resolving the failed check."
+        if phase == "retain" and record["version"] == 2 else
+        "Retry only after inspection; a partial stage cannot be overwritten or resumed by copying again. "
+        "Re-plan from the original only after independently verifying its contents and that no target was published."
+    )
     return (f"Phase: {phase}; source: {source} (exists: {os.path.lexists(source)}; content not reverified); "
             f"stage: {stage} (exists: {os.path.lexists(stage)}); final target: {target} "
             f"({publication}); backup: {backup}; "
-            f"record: {store.record_path(project.operation_id)}. Preserve all paths. "
-            "Retry only after inspection; a partial stage cannot be overwritten or resumed by copying again. "
-            "Re-plan from the original only after independently verifying its contents and that no target was published.")
+            f"record: {store.record_path(project.operation_id)}. Preserve all paths. {next_step}")
 
 
 def _transfer(project, store: RecordStore, identify, rename) -> str:
@@ -702,7 +724,7 @@ def _transfer(project, store: RecordStore, identify, rename) -> str:
                 raise FileExistsError(errno.EEXIST, "Final target is occupied while staging still exists", str(target))
             sync_dir(target.parent)
             actual = check_repository(target, record["target_identity"], identify)
-            published_tree = tree(target, after_rename=True)
+            published_tree = tree(target, added_root_xattrs=(PROVENANCE,))
             if not published_tree.matches_before_rename(record["stage_digest"]) or tree(source).digest != record["digest"]:
                 raise ProjectMigrationError("Final target or source differs from the verified copy")
             backup = current_backup()
@@ -738,9 +760,16 @@ def _transfer(project, store: RecordStore, identify, rename) -> str:
             rename(source, backup, actual)
         sync_dir(source.parent)
         original = check_repository(backup, project.identity, identify)
-        if os.path.lexists(source) or not tree(backup, after_rename=True).matches_before_rename(record["digest"]):
-            raise ProjectMigrationError("Cannot verify the retained original and vacated source path")
+        if os.path.lexists(source):
+            raise ProjectMigrationError(f"Original path is occupied after retaining the original: {source}")
+        retained_tree = tree(backup, added_root_xattrs=(PROVENANCE, MACL))
+        if not retained_tree.matches_before_rename(record["digest"]):
+            raise ProjectMigrationError(f"Cannot verify the retained original: stable digest differs at {backup}")
         check_volumes()
+        check_repository(target, record["target_identity"], repository_identity)
+        check_repository(backup, original, repository_identity)
+        if os.path.lexists(source):
+            raise ProjectMigrationError(f"Original path became occupied during retain verification: {source}")
         record.update(phase="complete", backup_identity=original)
         store.write(record)
         if (os.path.lexists(container)

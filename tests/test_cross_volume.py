@@ -6,12 +6,14 @@ import subprocess
 import stat
 import sys
 import tempfile
+import tomllib
 import unittest
 import io
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -158,6 +160,182 @@ class CrossVolumeTests(unittest.TestCase):
             self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
             self.move(plan, "already-moved")
 
+    def test_retaining_original_accepts_added_root_macl_with_existing_provenance(self):
+        plan = self.plan()
+        macl = b"com.apple.macl".hex()
+        provenance = migration.cross.PROVENANCE
+        original_metadata = migration.cross._mac_metadata
+        inode = self.source.stat().st_ino
+
+        def metadata(path):
+            attrs, acl = original_metadata(path)
+            attrs = [(key, value) for key, value in attrs if key not in (macl, provenance)]
+            if path == self.source or path.parent == self.source.parent:
+                attrs.append((provenance, "original"))
+            if path.parent == self.source.parent and path != self.source:
+                attrs.append((macl, "added"))
+            return sorted(attrs), acl
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            self.move(plan, "moved")
+            record = self.record()
+            backup = Path(record["backup"])
+            self.assertEqual(record["phase"], "complete")
+            self.assertEqual(record["backup_identity"], record["source_identity"])
+            self.assertEqual(backup.stat().st_ino, inode)
+            self.assertEqual(dict(metadata(backup)[0])[macl], "added")
+            self.assertEqual(dict(metadata(backup)[0])[provenance], "original")
+            self.assertFalse(self.source.exists())
+            self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
+            self.move(plan, "already-moved")
+
+    def test_retain_integrity_and_cli_gates(self):
+        plan = self.plan()
+        plan_path = self.root / "plan.json"
+        migration._write_plan_json(plan, plan_path)
+        plan_bytes = plan_path.read_bytes()
+        config = self.root / "config.toml"
+        config.write_text(f"[projects.{json.dumps(str(self.source))}]\ntrust_level = 'trusted'\n")
+        config_bytes = config.read_bytes()
+        record_path = self.state / (plan.projects[0].operation_id + ".json")
+        macl = b"com.apple.macl".hex()
+        provenance = migration.cross.PROVENANCE
+        original_metadata = migration.cross._mac_metadata
+        rename = migration._rename_exclusive
+        retained_macl = "original"
+        child_macl = False
+
+        def metadata(path):
+            attrs, acl = original_metadata(path)
+            attrs = [(key, value) for key, value in attrs if key not in (macl, provenance)]
+            if path == self.source or path == self.target or path.name == "repository":
+                attrs.append((macl, "original"))
+            elif path.parent == self.source.parent:
+                if retained_macl is not None:
+                    attrs.append((macl, retained_macl))
+            elif child_macl and path.name == "tracked" and path.parent.parent == self.source.parent:
+                attrs.append((macl, "added"))
+            return sorted(attrs), acl
+
+        def interrupt(source, target, identity):
+            rename(source, target, identity)
+            if source == self.source:
+                raise OSError("interrupted after retaining original")
+
+        def cli(command, exit_code, status=None, *args):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                actual = migration.main([command, "--plan", str(plan_path), *args])
+            self.assertEqual(actual, exit_code, stdout.getvalue() + stderr.getvalue())
+            if status is not None:
+                result, = json.loads(stdout.getvalue())
+                self.assertEqual(result["status"], status, result)
+                return result["message"]
+            return stderr.getvalue()
+
+        def rejected(message):
+            self.assertIn(message, cli("execute", 1, "failed", "--execute"))
+            cli("verify", 1, "incomplete")
+            self.assertIn("Phase: retain", cli("trust", 1, None, "--config", str(config), "--execute"))
+            self.assertEqual(record_path.read_bytes(), record_bytes)
+            self.assertEqual(config.read_bytes(), config_bytes)
+            self.assertEqual(plan_path.read_bytes(), plan_bytes)
+            self.assertEqual((self.target / "new-work").read_bytes(), b"local edit")
+            self.assertEqual(backup.stat().st_ino, inode)
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            with patch.object(migration, "_rename_exclusive", side_effect=interrupt):
+                self.assertIn("interrupted after retaining original", cli("execute", 1, "failed", "--execute"))
+            record = self.record()
+            record_bytes = record_path.read_bytes()
+            backup = Path(record["backup"])
+            inode = backup.stat().st_ino
+            self.assertEqual(record["phase"], "retain")
+            (self.target / "new-work").write_bytes(b"local edit")
+            for retained_macl in (None, "replaced"):
+                with self.subTest(retained_macl=retained_macl):
+                    rejected("stable digest differs")
+            retained_macl = "original"
+            child_macl = True
+            rejected("stable digest differs")
+            child_macl = False
+            subprocess.run(["chmod", "+a", "everyone allow read", backup / "tracked"], check=True)
+            rejected("stable digest differs")
+            subprocess.run(["chmod", "-N", backup / "tracked"], check=True)
+            tracked_mode = stat.S_IMODE((backup / "tracked").stat().st_mode)
+            (backup / "tracked").chmod(tracked_mode ^ stat.S_IXUSR)
+            rejected("stable digest differs")
+            (backup / "tracked").chmod(tracked_mode)
+
+            lstat = Path.lstat
+            real_tree = migration.cross.tree
+
+            def unstable_tree(path, *args, **options):
+                if path != backup:
+                    return real_tree(path, *args, **options)
+                root_samples = 0
+
+                def changing_stat(entry):
+                    nonlocal root_samples
+                    info = lstat(entry)
+                    if entry == backup:
+                        root_samples += 1
+                        if root_samples == 3:
+                            return SimpleNamespace(**{
+                                field: getattr(info, field) + (field == "st_ctime_ns")
+                                for field in migration.cross.INSPECTION_FIELDS
+                            })
+                    return info
+
+                with patch.object(Path, "lstat", changing_stat):
+                    return real_tree(path, *args, **options)
+
+            with patch.object(migration.cross, "tree", side_effect=unstable_tree):
+                for _ in range(2):
+                    rejected(f"changed during inspection: {backup} (st_ctime_ns)")
+            (backup / "tracked").write_bytes(b"changed")
+            rejected("stable digest differs")
+            (backup / "tracked").write_bytes(b"history")
+
+            def occupy_old_path(path, *args, **options):
+                snapshot = real_tree(path, *args, **options)
+                if path == backup:
+                    self.source.symlink_to("missing")
+                return snapshot
+
+            with patch.object(migration.cross, "tree", side_effect=occupy_old_path):
+                self.assertIn("became occupied", cli("execute", 1, "failed", "--execute"))
+            self.assertTrue(self.source.is_symlink())
+            self.source.unlink()
+            self.assertEqual(record_path.read_bytes(), record_bytes)
+            self.assertEqual(config.read_bytes(), config_bytes)
+            for path, status in ((backup, "failed"), (self.target, "bad")):
+                saved = path.with_suffix(".saved")
+                path.rename(saved)
+                subprocess.run(["ditto", saved, path], check=True)
+                try:
+                    self.assertIn("Repository identity differs", cli("execute", 1, status, "--execute"))
+                    self.assertEqual(record_path.read_bytes(), record_bytes)
+                    self.assertEqual(config.read_bytes(), config_bytes)
+                finally:
+                    path.rename(path.with_suffix(".replacement"))
+                    saved.rename(path)
+            self.target_uuid = "replacement-volume"
+            self.assertIn("volume", cli("execute", 1, "unsafe", "--execute"))
+            self.assertEqual(record_path.read_bytes(), record_bytes)
+            self.assertEqual(config.read_bytes(), config_bytes)
+            self.target_uuid = "target-fixture"
+            cli("execute", 0, "moved", "--execute")
+            self.assertEqual(self.record()["backup_identity"], record["source_identity"])
+            cli("verify", 0, "ok")
+            cli("execute", 0, "already-moved", "--execute")
+            cli("trust", 0, "updated", "--config", str(config), "--execute")
+            projects = tomllib.loads(config.read_text())["projects"]
+            self.assertEqual(projects[str(self.target)]["trust_level"], "trusted")
+            self.assertNotIn("trust_level", projects.get(str(self.source), {}))
+            self.assertEqual((self.target / "new-work").read_bytes(), b"local edit")
+            self.assertEqual(backup.stat().st_ino, inode)
+
     def test_resume_after_retain_checks_all_other_backup_changes(self):
         plan = self.plan()
         original_metadata = migration.cross._mac_metadata
@@ -230,6 +408,7 @@ class CrossVolumeTests(unittest.TestCase):
         rename = migration._rename_exclusive
         write = migration.cross.RecordStore.write
         target_provenance = "added"
+        target_macl = False
         changed_child = True
 
         def metadata(path):
@@ -237,6 +416,8 @@ class CrossVolumeTests(unittest.TestCase):
             attrs = [(key, value) for key, value in attrs if key != migration.cross.PROVENANCE]
             if path == self.target:
                 attrs.append((migration.cross.PROVENANCE, target_provenance))
+                if target_macl:
+                    attrs.append((migration.cross.MACL, "added"))
             if path == self.target / "tracked" and changed_child:
                 attrs.append((migration.cross.PROVENANCE, "child changed"))
             return sorted(attrs), acl
@@ -258,6 +439,10 @@ class CrossVolumeTests(unittest.TestCase):
             self.assertIn("Final target or source differs", self.move(plan, "failed").message)
             self.assertTrue(self.source.exists())
             changed_child = False
+            target_macl = True
+            self.assertIn("Final target or source differs", self.move(plan, "failed").message)
+            self.assertEqual(self.record()["phase"], "publish")
+            target_macl = False
             with patch.object(migration.cross.RecordStore, "write", interrupt_retain):
                 self.assertIn("interrupted before retaining original", self.move(plan, "failed").message)
             record = self.record()
@@ -268,6 +453,11 @@ class CrossVolumeTests(unittest.TestCase):
             self.assertIn("changed before retaining the original", self.move(plan, "failed").message)
             self.assertTrue(self.source.exists())
             target_provenance = "added"
+            legacy_v2 = dict(record)
+            del legacy_v2["target_digest"]
+            migration.cross.RecordStore(self.state).write(legacy_v2)
+            self.assertIn("changed before retaining the original", self.move(plan, "failed").message)
+            migration.cross.RecordStore(self.state).write(record)
             self.move(plan, "moved")
             self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
 
@@ -515,7 +705,10 @@ class CrossVolumeTests(unittest.TestCase):
         with patch.object(datetime, "date", Clock):
             with patch.object(migration, "_rename_exclusive", side_effect=interrupt(True)):
                 self.move(plan, "failed")
-            abandoned = Path(self.record()["backup"])
+            legacy_v2 = self.record()
+            abandoned = Path(legacy_v2["backup"])
+            del legacy_v2["target_digest"]
+            migration.cross.RecordStore(self.state).write(legacy_v2)
             self.assertIn("2026-12-25", abandoned.name)
             self.assertTrue(self.source.exists())
             Clock.day = date(2026, 11, 26)
