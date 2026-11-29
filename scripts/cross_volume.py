@@ -121,12 +121,18 @@ def volume_evidence(path: Path) -> dict:
 
 def assert_volume(path: Path, evidence: dict) -> None:
     anchor = Path(evidence["anchor"])
+    persistent = evidence["uuid"]
+    if persistent:
+        if not os.path.lexists(anchor):
+            raise ProjectMigrationError(f"Planned volume anchor is unavailable (possibly unmounted): {anchor} (expected {persistent})")
+        observed = volume_uuid(anchor)
+        if observed != persistent:
+            raise ProjectMigrationError(f"Volume identity mismatch at {anchor}: expected {persistent}, observed {observed}")
     current = path
     while not os.path.lexists(current):
         current = current.parent
     if spelling(current) != current or not current.is_relative_to(anchor):
         raise ProjectMigrationError(f"Path changed or was redirected since planning: {path}")
-    persistent = evidence["uuid"]
     if persistent and (volume_uuid(current) != persistent or volume_uuid(anchor) != persistent):
         raise ProjectMigrationError(f"Volume changed or is no longer mounted: {path} (expected {persistent})")
     if not persistent and (not evidence.get("mount_session")
@@ -149,7 +155,7 @@ def _mac_metadata(path: Path) -> tuple:
     get_xattr.restype = C.c_ssize_t
     size = list_xattr(encoded, None, 0, 1)  # XATTR_NOFOLLOW
     attrs = []
-    if size < 0 and C.get_errno() not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+    if size < 0:
         raise OSError(C.get_errno(), "Cannot list extended attributes", str(path))
     if size > 0:
         names = C.create_string_buffer(size)
@@ -172,7 +178,7 @@ def _mac_metadata(path: Path) -> tuple:
     LIBC.acl_free.argtypes = [C.c_void_p]
     acl = get_acl(encoded, 0x100)  # ACL_TYPE_EXTENDED
     if not acl:
-        if C.get_errno() not in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP):
+        if C.get_errno() != errno.ENOENT:
             raise OSError(C.get_errno(), "Cannot read ACL", str(path))
         return attrs, None
     try:
@@ -217,11 +223,24 @@ class Tree(NamedTuple):
     symlinks: bool
     executable: bool
     ownership: tuple[tuple[int, int, int], ...]
+    copy_digest: str
+
+
+PROVENANCE = b"com.apple.provenance".hex()
+
+
+def portable_row(row):
+    metadata = row[5]
+    if metadata is None:
+        return row
+    attrs, acl = metadata
+    return (*row[:5], ([item for item in attrs if item[0] != PROVENANCE], acl), row[6])
 
 
 def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, entries=None) -> Tree:
     """Hash path names, types, contents and required metadata without following links."""
     checksum = hashlib.sha256()
+    copy_checksum = hashlib.sha256()
     blocks = 0
     symlinks = executable = False
     hardlinks = {}
@@ -259,6 +278,7 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
             row = (relative, info.st_mode, info.st_uid, info.st_gid,
                    getattr(info, "st_flags", 0), _mac_metadata(entry) if DARWIN else None, payload)
             checksum.update(json.dumps(row, ensure_ascii=True).encode() + b"\n")
+            copy_checksum.update(json.dumps(portable_row(row), ensure_ascii=True).encode() + b"\n")
             if entries is not None:
                 entries[relative] = row[1:]
         elif DARWIN:
@@ -273,7 +293,7 @@ def tree(path: Path, allocation: int = 4096, *, contents=True, durable=False, en
             raise ProjectMigrationError(f"Source or copy changed during inspection: {entry}")
 
     visit(path, "")
-    return Tree(checksum.hexdigest(), blocks, symlinks, executable, tuple(sorted(ownership)))
+    return Tree(checksum.hexdigest(), blocks, symlinks, executable, tuple(sorted(ownership)), copy_checksum.hexdigest())
 
 
 def copy_repository(source: Path, stage: Path) -> None:
@@ -327,18 +347,20 @@ def copy_repository(source: Path, stage: Path) -> None:
     copy_entry(source, stage)
 
 
-def describe_difference(source: Path, candidate: Path) -> str:
-    expected, actual = {}, {}
-    tree(source, entries=expected)
-    tree(candidate, entries=actual)
+def compare_entries(expected, actual):
+    count = 0
     for path in sorted(expected.keys() | actual.keys()):
         if path not in expected or path not in actual:
-            return f"entry differs: {path or '.'}"
-        if expected[path] != actual[path]:
+            return f"entry differs: {path or '.'}", 0
+        a, b = expected[path], actual[path]
+        if a[4] is not None and b[4] is not None:
+            count += dict(a[4][0]).get(PROVENANCE) != dict(b[4][0]).get(PROVENANCE)
+        left, right = portable_row((path, *a))[1:], portable_row((path, *b))[1:]
+        if left != right:
             names = ("type/permissions", "owner", "group", "file flags", "ACL/xattrs", "content or links")
-            fields = [name for name, a, b in zip(names, expected[path], actual[path]) if a != b]
-            return f"{path or '.'}: {', '.join(fields)}"
-    return "tree changed during comparison"
+            fields = [name for name, a, b in zip(names, left, right) if a != b]
+            return f"{path or '.'}: {', '.join(fields)}", 0
+    return None, count
 
 
 class RecordStore:
@@ -374,9 +396,44 @@ class RecordStore:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ProjectMigrationError(f"Migration record must be a private regular file: {file}")
-            record = json.load(stream)
-        if not isinstance(record, dict) or record.get("id") != record_id or record.get("version") != 1:
+            try:
+                record = json.load(stream)
+            except (ValueError, UnicodeError) as exc:
+                raise ProjectMigrationError(f"Cannot decode migration record: {file}: {exc}") from exc
+        if (not isinstance(record, dict) or record.get("id") != record_id or
+                type(record.get("version")) is not int or record["version"] not in (1, 2)):
             raise ProjectMigrationError(f"Invalid migration record: {file}")
+        phase = record.get("phase")
+        required = {"source", "target", "source_identity", "source_volume", "target_volume", "container", "digest"}
+        if phase in ("publish", "retain", "complete"):
+            required |= {"target_identity", "container_identity"}
+            if record["version"] == 2:
+                required |= {"stage_digest", "provenance_count"}
+        if phase in ("retain", "complete"):
+            required.add("backup")
+        if phase == "complete":
+            required.add("backup_identity")
+        if phase not in ("copying", "publish", "retain", "complete") or not required <= record.keys():
+            raise ProjectMigrationError(f"Incomplete or unknown migration record format: {file}")
+        if record["version"] == 2 and (record.get("digest_format") != "strict-v1+copy-v2" or
+                (phase != "copying" and (type(record["provenance_count"]) is not int or record["provenance_count"] < 0))):
+            raise ProjectMigrationError(f"Unknown migration digest format: {file}")
+        for key in ("digest", "stage_digest"):
+            if key in record and (not isinstance(record[key], str) or len(record[key]) != 64 or
+                                  any(ch not in "0123456789abcdef" for ch in record[key])):
+                raise ProjectMigrationError(f"Invalid {key} in migration record: {file}")
+        for key in ("source", "target", "container", "backup"):
+            if key in record and (not isinstance(record[key], str) or not Path(record[key]).is_absolute() or
+                                  ".." in Path(record[key]).parts or "\0" in record[key]):
+                raise ProjectMigrationError(f"Invalid {key} path in migration record: {file}")
+        for key, length in (("source_identity", 9), ("target_identity", 9), ("backup_identity", 9), ("container_identity", 3)):
+            if key in record and (not isinstance(record[key], list) or len(record[key]) != length or
+                                  any(type(value) is not int or value < 0 for value in record[key])):
+                raise ProjectMigrationError(f"Invalid {key} in migration record: {file}")
+        for key in ("source_volume", "target_volume"):
+            volume = record[key]
+            if not isinstance(volume, dict) or not {"uuid", "anchor", "identity"} <= volume.keys():
+                raise ProjectMigrationError(f"Invalid {key} in migration record: {file}")
         return record
 
     def record_path(self, record_id: str) -> Path:
@@ -444,11 +501,19 @@ def completed(project, record, identify) -> str:
     if os.path.lexists(source) and not (source.is_symlink() and source.exists() and source.samefile(target)):
         raise ProjectMigrationError(f"Original path is occupied or has a dangling link: {source}")
     backup = Path(record["backup"])
+    historical = ""
+    if record["version"] == 2:
+        historical = f" At initial copy verification: {copy_report(record['provenance_count'])}"
     if not os.path.lexists(backup):
-        return f"Migration complete. Runbook record retained. Rollback copy is no longer available: {backup}"
+        return f"Migration complete. Runbook record retained. Rollback copy is no longer available: {backup}.{historical}"
     if not identity_matches(repository_identity(backup), record["backup_identity"], persistent=True):
         raise ProjectMigrationError(f"Registered rollback copy identity differs: {backup}")
-    return f"Migration complete. Retained original: {backup}"
+    return f"Migration complete. Retained original: {backup}.{historical}"
+
+
+def copy_report(count: int) -> str:
+    return (f"Only com.apple.provenance differed on {count} entries." if count else
+            "No cross-copy metadata or content differences.")
 
 
 def _probe_ownership(directory: Path, required: Tree) -> None:
@@ -501,6 +566,42 @@ def _probe(container: Path, required: Tree, rename) -> None:
 
 
 def transfer(project, store: RecordStore, identify, rename) -> str:
+    try:
+        return _transfer(project, store, identify, rename)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        try:
+            record = store.read(project.operation_id)
+            detail = recovery_detail(project, store, record)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as read_error:
+            detail = f"Record unavailable: {store.record_path(project.operation_id)}: {read_error}"
+        if isinstance(exc, OSError):
+            raise OSError(exc.errno, f"{exc}; {detail}") from exc
+        raise ProjectMigrationError(f"{exc}; {detail}") from exc
+
+
+def recovery_detail(project, store, record):
+    source, target = Path(project.source), Path(project.destination)
+    stage = target.parent / (".migration-" + project.operation_id) / "repository"
+    phase = record["phase"] if record else "not recorded"
+    backup = record.get("backup", "not recorded") if record else "not recorded"
+    publication = "not present at the final pathname"
+    if os.path.lexists(target):
+        publication = "occupied; publication unconfirmed"
+        if record and record.get("target_identity") and not os.path.lexists(stage):
+            try:
+                if spelling(target) == target and identity_matches(repository_identity(target), record["target_identity"], persistent=True):
+                    publication = "recorded target identity present; Git and content not reverified here"
+            except (OSError, RuntimeError, ValueError):
+                pass
+    return (f"Phase: {phase}; source: {source} (exists: {os.path.lexists(source)}; content not reverified); "
+            f"stage: {stage} (exists: {os.path.lexists(stage)}); final target: {target} "
+            f"({publication}); backup: {backup}; "
+            f"record: {store.record_path(project.operation_id)}. Preserve all paths. "
+            "Retry only after inspection; a partial stage cannot be overwritten or resumed by copying again. "
+            "Re-plan from the original only after independently verifying its contents and that no target was published.")
+
+
+def _transfer(project, store: RecordStore, identify, rename) -> str:
     """Continue only from a durable phase and its matching on-disk identities."""
     from datetime import date, timedelta
 
@@ -520,6 +621,8 @@ def transfer(project, store: RecordStore, identify, rename) -> str:
             record_matches(project, record)
             if record["phase"] == "complete":
                 return completed(project, record, identify)
+            if record["version"] == 1:
+                raise ProjectMigrationError("Legacy v1 incomplete record; automatic cutover disabled")
         else:
             if os.path.lexists(target):
                 raise FileExistsError(errno.EEXIST, "Destination already exists", str(target))
@@ -531,7 +634,7 @@ def transfer(project, store: RecordStore, identify, rename) -> str:
             container = target.parent / (".migration-" + project.operation_id)
             if os.path.lexists(container):
                 raise FileExistsError(errno.EEXIST, "Staging path already exists", str(container))
-            record = {"version": 1, "id": project.operation_id, "phase": "copying",
+            record = {"version": 2, "digest_format": "strict-v1+copy-v2", "id": project.operation_id, "phase": "copying",
                       "source": str(source), "target": str(target), "source_identity": list(project.identity),
                       "source_volume": project.source_volume, "target_volume": project.target_volume,
                       "digest": required.digest, "container": str(container)}
@@ -555,15 +658,19 @@ def transfer(project, store: RecordStore, identify, rename) -> str:
             if not stage.is_dir() or stage.is_symlink():
                 raise ProjectMigrationError(f"Copy did not reach a verifiable stage. Source retained: {container}")
             check_repository(source, project.identity, identify)
-            if tree(source).digest != record["digest"]:
+            expected, actual = {}, {}
+            original_tree = tree(source, entries=expected)
+            if original_tree.digest != record["digest"]:
                 raise ProjectMigrationError(f"Source changed during the copy: {source}")
-            if tree(stage, durable=True).digest != record["digest"]:
-                detail = describe_difference(source, stage)
-                raise ProjectMigrationError(f"Staged copy is incomplete or its metadata differs: {detail}. Stage: {stage}")
+            staged_tree = tree(stage, durable=True, entries=actual)
+            detail, count = compare_entries(expected, actual)
+            if detail or staged_tree.copy_digest != original_tree.copy_digest:
+                raise ProjectMigrationError(f"Staged copy is incomplete or its metadata differs: {detail or 'copy digest mismatch'}. Stage: {stage}")
             candidate = identify(stage)
             sync_dir(container)
             sync_dir(container.parent)
-            record.update(phase="publish", target_identity=candidate)
+            record.update(phase="publish", target_identity=candidate, stage_digest=staged_tree.digest,
+                          provenance_count=count)
             store.write(record)
 
         if record["phase"] == "publish":
@@ -573,14 +680,14 @@ def transfer(project, store: RecordStore, identify, rename) -> str:
                 if not identity_matches(directory_identity(container), record["container_identity"], persistent=True):
                     raise ProjectMigrationError(f"Staging identity changed: {container}")
                 candidate = check_repository(stage, record["target_identity"], identify)
-                if tree(stage).digest != record["digest"] or tree(source).digest != record["digest"]:
+                if tree(stage).digest != record["stage_digest"] or tree(source).digest != record["digest"]:
                     raise ProjectMigrationError("Source or staging content changed before publication")
                 rename(stage, target, candidate)
             elif os.path.lexists(stage):
                 raise FileExistsError(errno.EEXIST, "Final target is occupied while staging still exists", str(target))
             sync_dir(target.parent)
             actual = check_repository(target, record["target_identity"], identify)
-            if tree(target).digest != record["digest"] or tree(source).digest != record["digest"]:
+            if tree(target).digest != record["stage_digest"] or tree(source).digest != record["digest"]:
                 raise ProjectMigrationError("Final target or source differs from the verified copy")
             backup = current_backup()
             if os.path.lexists(backup):
@@ -595,7 +702,7 @@ def transfer(project, store: RecordStore, identify, rename) -> str:
         check_repository(target, record["target_identity"], identify)
         if os.path.lexists(source):
             actual = check_repository(source, project.identity, identify)
-            if tree(target).digest != record["digest"] or tree(source).digest != record["digest"]:
+            if tree(target).digest != record["stage_digest"] or tree(source).digest != record["digest"]:
                 raise ProjectMigrationError("Source or target changed before retaining the original")
             # A durable intent may have been prepared on an earlier day.
             # The existing name stays authoritative once the source is gone.
@@ -622,4 +729,5 @@ def transfer(project, store: RecordStore, identify, rename) -> str:
                 and identity_matches(directory_identity(container), record["container_identity"], persistent=True)
                 and not any(container.iterdir())):
             container.rmdir()
-        return f"Migration complete. Retained original: {backup}. Record: {store.record_path(project.operation_id)}"
+        return (f"Migration complete. Retained original: {backup}. Record: {store.record_path(project.operation_id)}. "
+                f"Verified copy: {copy_report(record['provenance_count'])}")

@@ -675,21 +675,26 @@ def _store(state_dir: str | Path | None = None) -> cross.RecordStore:
     return cross.RecordStore(path.parent.resolve() / path.name)
 
 
-def _rollback_exclusions(store: cross.RecordStore, errors: list[str]) -> list[Path]:
+def _rollback_exclusions(store: cross.RecordStore, errors: list[str], sources: Sequence[Path], skipped: list[str]) -> list[Path]:
     excluded = []
     try:
         for record in store.records():
             if not record.get("backup"):
                 continue
             backup = Path(record["backup"])
-            if not _occupied(backup):
-                continue
-            cross.assert_volume(backup.parent, record["source_volume"])
-            identity = record.get("backup_identity", record["source_identity"])
-            if not cross.identity_matches(cross.repository_identity(backup), identity, persistent=True):
-                errors.append(f"Registered rollback copy identity differs: {backup}")
-                continue
-            excluded.append(backup)
+            try:
+                if not _occupied(backup):
+                    continue
+                excluded.append(backup)
+                cross.assert_volume(backup.parent, record["source_volume"])
+                identity = record.get("backup_identity", record["source_identity"])
+                if not cross.identity_matches(cross.repository_identity(backup), identity, persistent=True):
+                    raise ProjectMigrationError(f"Registered rollback copy identity differs: {backup}")
+            except (OSError, ValueError, TypeError, KeyError, ProjectMigrationError) as exc:
+                if any(_contains(root, backup) or _contains(backup, root) for root in sources):
+                    errors.append(str(exc))
+                else:
+                    skipped.append(f"Warning: unrelated registered rollback copy: {backup}: {exc}")
     except (OSError, ValueError, TypeError, KeyError, ProjectMigrationError) as exc:
         errors.append(f"Cannot inspect rollback records: {exc}")
     return excluded
@@ -716,7 +721,7 @@ def build_migration_plan(
     skipped: list[str] = []
     errors: list[str] = []
     store = _store(state_dir)
-    excluded.extend(_rollback_exclusions(store, errors))
+    excluded.extend(_rollback_exclusions(store, errors, [source for _, source in source_inputs], skipped))
     repos: dict[Path, set[str]] = {}
     for original, source in source_inputs:
         try:
@@ -746,7 +751,7 @@ def build_migration_plan(
                 if not cross.DARWIN or not source_volume["uuid"] or not target_volume["uuid"]:
                     raise ProjectMigrationError(f"Cross-volume move lacks supported metadata or persistent volume evidence: {repo}")
                 if cross.volume_uuid(_existing_ancestor(store.path)) == target_volume["uuid"]:
-                    raise ProjectMigrationError("Keep the migration state directory off the destination volume")
+                    raise ProjectMigrationError(f"Keep the migration state directory off the destination volume ({target_volume['uuid']}): {store.path}. Choose --state-dir PATH on another volume, outside the source repository.")
                 if _contains(repo, store.path):
                     raise ProjectMigrationError("Keep the migration state directory outside the source repository")
                 name_limit = os.pathconf(repo.parent, "PC_NAME_MAX")
@@ -798,15 +803,29 @@ def _state(project: ProjectRecord, paths: _BatchPaths, *, moving: bool, store=No
 
     try:
         _require_identity(project)
+        source_error = None
         try:
             if project.source_volume:
                 cross.assert_volume(source.parent, project.source_volume)
+        except (OSError, ProjectMigrationError) as exc:
+            source_error = exc
+        try:
             if project.target_volume:
                 cross.assert_volume(target.parent, project.target_volume)
         except (OSError, ProjectMigrationError) as exc:
             return result("unsafe", str(exc))
         if project.method == "copy":
-            record = store.read(project.operation_id)
+            try:
+                record = store.read(project.operation_id)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                return result("bad", f"Record unreadable: {store.record_path(project.operation_id)}: {exc}")
+            if source_error:
+                if record and record["phase"] == "complete":
+                    cross.record_matches(project, record)
+                    cross.check_repository(target, record["target_identity"], lambda path: _repo_identity(
+                        path, destination=target, paths=paths, history=True))
+                    return result("unsafe", f"Target identity and Git verified; source volume/path not verified: {source_error}")
+                return result("unsafe", f"Source volume/path not verified: {source_error}; record {'incomplete' if record else 'unavailable'}: {store.record_path(project.operation_id)}")
             if record:
                 cross.record_matches(project, record)
                 if record["phase"] == "complete":
@@ -817,6 +836,21 @@ def _state(project: ProjectRecord, paths: _BatchPaths, *, moving: bool, store=No
                 if moving and source.is_dir() and _contains(source, Path.cwd()):
                     return result("unsafe", f"Run outside the source working directory: {source}")
                 phase = record["phase"]
+                if record["version"] == 1:
+                    evidence = []
+                    for candidate, expected in ((source, record["source_identity"]),
+                                                (target, record.get("target_identity")),
+                                                (Path(record["backup"]) if record.get("backup") else None,
+                                                 record["source_identity"])):
+                        if candidate is not None and expected and _occupied(candidate):
+                            try:
+                                cross.check_repository(candidate, expected, lambda path: _repo_identity(
+                                    path, destination=target, paths=paths, history=True))
+                                evidence.append(f"Identity and Git verified at {candidate}; legacy digest not reverified")
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                evidence.append(f"Cannot confirm {candidate}: {exc}")
+                    return result("incomplete", "Legacy v1 incomplete record; automatic cutover disabled. " +
+                                  "; ".join(evidence) + ". " + cross.recovery_detail(project, store, record))
                 if moving:
                     if source.is_dir():
                         _check_location(source, project, paths, history=False)
@@ -825,11 +859,11 @@ def _state(project: ProjectRecord, paths: _BatchPaths, *, moving: bool, store=No
                             path, destination=target, paths=paths, history=False
                         ))
                 if phase == "publish":
-                    phase = "target published; source retained in place" if _occupied(target) else "staged; publication pending"
+                    phase = "target pathname occupied; publication needs verification" if _occupied(target) else "staged; publication pending"
                 elif phase == "retain":
-                    phase = "source already renamed; completion pending" if not _occupied(source) else "source rename pending"
+                    phase = "source pathname vacant; retained original needs verification" if not _occupied(source) else "source rename pending"
                 return result("dry-run" if moving else "incomplete",
-                              f"{phase}. Recovery record: {store.record_path(project.operation_id)}")
+                              f"{phase}. {cross.recovery_detail(project, store, record)}")
             if _occupied(target):
                 return result("collision", f"Unrecorded destination exists: {target}")
             if not moving:
@@ -838,6 +872,8 @@ def _state(project: ProjectRecord, paths: _BatchPaths, *, moving: bool, store=No
             if _contains(source, Path.cwd()):
                 return result("unsafe", f"Run outside the source working directory: {source}")
             return result("dry-run", f"Copy, verify, publish, and retain original: {source} -> {target}")
+        if source_error:
+            return result("unsafe", str(source_error))
         if _occupied(target):
             if _occupied(source) and not (source.is_symlink() and source.exists() and source.samefile(target)):
                 return result("collision", f"Source and destination both exist: {source} -> {target}")

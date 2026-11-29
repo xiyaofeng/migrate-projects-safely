@@ -19,7 +19,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
 ```
 
-The workflow uses the skill’s `.venv/bin/python` when available. Its fallback checks that `python3` is at least 3.11. Install the pinned wheel in whichever environment runs the helper before making a TOML change. Invoke `$migrate-projects-safely` in Codex with the source directories and destination workspace. Review the exact move plan and verify the result before making any authorized trust edits. See [SKILL.md](SKILL.md) for the workflow, recovery notes, and Python API.
+The workflow uses the skill’s `.venv/bin/python` when available. Its fallback checks that `python3` is at least 3.11. Both trust preview and execution with nonempty changes require the pinned wheel in the same interpreter. Invoke `$migrate-projects-safely` in Codex with the source directories and destination workspace. Review the exact move plan and verify the result before making any authorized trust edits. For an external-to-internal copy, use `plan --state-dir /Volumes/SourceVolume/private-migration-state` outside the repository, on the source volume (private mode 0700); unplugging that volume makes its records unavailable. See [SKILL.md](SKILL.md) for the workflow, recovery notes, and Python API.
 
 ## Regression tests
 

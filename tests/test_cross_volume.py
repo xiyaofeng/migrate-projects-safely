@@ -7,6 +7,8 @@ import stat
 import sys
 import tempfile
 import unittest
+import io
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -168,6 +170,167 @@ class CrossVolumeTests(unittest.TestCase):
         self.assertTrue(self.source.exists())
         self.assertFalse(self.target.exists())
         self.assertFalse(self.state.exists())
+
+    def test_provenance_comparison_and_strict_source(self):
+        original = migration.cross._mac_metadata
+        plan = self.plan()
+
+        def metadata(path):
+            attrs, acl = original(path)
+            attrs = [(key, val) for key, val in attrs if key != migration.cross.PROVENANCE]
+            if path.name == "tracked":
+                attrs.append((migration.cross.PROVENANCE, "target" if path.is_relative_to(self.workspace) else "source"))
+            return sorted(attrs), acl
+
+        with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+            result = self.move(plan, "moved")
+            self.assertIn("1 entries", result.message)
+            self.assertEqual(self.record()["provenance_count"], 1)
+            self.assertNotEqual(self.record()["digest"], self.record()["stage_digest"])
+            self.assertIn("1 entries", self.move(plan, "already-moved").message)
+
+    def test_non_provenance_differences_still_fail(self):
+        original = migration.cross._mac_metadata
+        for index, attribute in enumerate(("com.apple.macl", "com.apple.quarantine", "business", "ACL")):
+            with self.subTest(attribute=attribute):
+                plan = self.plan()
+                project, = plan.projects
+                plan = replace(plan, projects=[replace(project, operation_id=str(index) * 32)])
+
+                def metadata(path):
+                    attrs, acl = original(path)
+                    if path.name == "tracked" and path.is_relative_to(self.workspace):
+                        attrs = list(attrs) + [(migration.cross.PROVENANCE, "different")]
+                        if attribute == "ACL":
+                            acl = "different"
+                        else:
+                            attrs.append((attribute.encode().hex(), "different"))
+                    return attrs, acl
+
+                with patch.object(migration.cross, "_mac_metadata", side_effect=metadata):
+                    result = self.move(plan, "failed")
+                self.assertIn("tracked: ACL/xattrs", result.message)
+                self.assertTrue(self.source.exists())
+                self.assertFalse(self.target.exists())
+
+    def test_real_stage_mutations_block_publication(self):
+        copy = migration.cross.copy_repository
+        (self.source / "untracked").write_text("local payload")
+        subprocess.run(["xattr", "-w", "com.example.business", "original", self.source / "tracked"], check=True)
+        for index, mutation in enumerate(("delete", "xattr", "acl")):
+            plan = self.plan()
+            project, = plan.projects
+            plan = replace(plan, projects=[replace(project, operation_id=str(index) * 32)])
+
+            def damaged(source, stage):
+                copy(source, stage)
+                if mutation == "delete":
+                    (stage / "untracked").unlink()
+                elif mutation == "xattr":
+                    subprocess.run(["xattr", "-w", "com.example.business", "changed", stage / "tracked"], check=True)
+                else:
+                    subprocess.run(["chmod", "+a", "everyone allow read", stage / "tracked"], check=True)
+
+            with patch.object(migration.cross, "copy_repository", side_effect=damaged):
+                result = self.move(plan, "failed")
+            self.assertIn("untracked" if mutation == "delete" else "tracked: ACL/xattrs", result.message)
+            self.assertEqual((self.source / "untracked").read_text(), "local payload")
+            self.assertFalse(self.target.exists())
+
+    def test_complete_stage_resume_and_equal_length_source_change(self):
+        plan = self.plan()
+        write = migration.cross.RecordStore.write
+
+        def stop_before_publish(store, record, **options):
+            if record["phase"] == "publish":
+                raise OSError("injected interruption before publish intent")
+            write(store, record, **options)
+
+        with patch.object(migration.cross.RecordStore, "write", stop_before_publish):
+            self.move(plan, "failed")
+        self.assertEqual(self.record()["phase"], "copying")
+        self.assertFalse(self.target.exists())
+        self.move(plan, "moved")
+        self.assertEqual(self.record()["phase"], "complete")
+
+    def test_equal_length_source_change_before_publication(self):
+        plan = self.plan()
+        write = migration.cross.RecordStore.write
+
+        def change_after_verified_stage(store, record, **options):
+            write(store, record, **options)
+            if record["phase"] == "publish":
+                (self.source / "tracked").write_text("changed")
+
+        with patch.object(migration.cross.RecordStore, "write", change_after_verified_stage):
+            result = self.move(plan, "failed")
+        self.assertIn("changed before publication", result.message)
+        self.assertFalse(self.target.exists())
+        self.assertEqual((self.source / "tracked").read_text(), "changed")
+
+    def test_offline_source_and_unrelated_backup_warning(self):
+        plan = self.plan()
+        self.move(plan, "moved")
+        backup = Path(self.record()["backup"])
+        config = self.root / "config.toml"
+        config.write_text("# unchanged\n")
+        self.system_uuid = "replacement"
+        result = migration.verify_migration_plan(plan)[0]
+        self.assertEqual(result.status, "unsafe")
+        self.assertIn("Target identity and Git verified", result.message)
+        with self.assertRaises(migration.ProjectMigrationError):
+            migration.update_codex_trust_paths(plan, config, execute=True, trust_level="trusted")
+        self.assertEqual(config.read_text(), "# unchanged\n")
+        self.system_uuid = "source-fixture"
+        self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
+        objects = backup / ".git/objects"
+        objects.rename(backup / ".git/old-objects")
+        objects.mkdir()
+        inventory = migration.build_migration_plan([self.target], self.root / "new", state_dir=self.state)
+        self.assertEqual(inventory.errors, [])
+        self.assertTrue(inventory.projects)
+        self.assertIn("Warning:", " ".join(inventory.skipped))
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = migration.main(["plan", "--source", str(self.target), "--destination", str(self.root / "new"),
+                                        "--state-dir", str(self.state)])
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Warning:", " ".join(json.loads(stdout.getvalue())["skipped"]))
+        for scan in (backup.parent, backup, backup / ".git"):
+            inventory = migration.build_migration_plan([scan], self.root / "new", state_dir=self.state)
+            self.assertTrue(inventory.errors)
+            self.assertFalse(inventory.projects)
+
+    def test_legacy_completed_record_remains_readable(self):
+        plan = self.plan()
+        self.move(plan, "moved")
+        record = self.record()
+        record["version"] = 1
+        for key in ("digest_format", "stage_digest", "provenance_count"):
+            del record[key]
+        store = migration.cross.RecordStore(self.state)
+        store.write(record)
+        self.assertEqual(migration.verify_migration_plan(plan)[0].status, "ok")
+        for phase in ("copying", "publish", "retain"):
+            record["phase"] = phase
+            store.write(record)
+            result = self.move(plan, "incomplete")
+            self.assertIn("Legacy v1", result.message)
+        record["version"] = 99
+        store.write(record)
+        self.assertIn(str(store.record_path(record["id"])), migration.verify_migration_plan(plan)[0].message)
+
+    def test_provenance_path_count_matrix(self):
+        provenance = migration.cross.PROVENANCE
+        def row(attrs, acl=None):
+            return (0o100644, 501, 20, 0, (attrs, acl), ["hash", "file"])
+        left = {"same": row([(provenance, "same")]), "missing": row([(provenance, "a")]),
+                "added": row([]), "different": row([(provenance, "b")]), "neither": row([])}
+        right = {"same": row([(provenance, "same")]), "missing": row([]),
+                 "added": row([(provenance, "new")]), "different": row([(provenance, "c")]), "neither": row([])}
+        self.assertEqual(migration.cross.compare_entries(left, right), (None, 3))
+        right["different"] = row([(provenance, "c"), ("business".encode().hex(), "lost")])
+        self.assertEqual(migration.cross.compare_entries(left, right), ("different: ACL/xattrs", 0))
 
     def test_special_entry_is_early_failure(self):
         plan = self.plan()
